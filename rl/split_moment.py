@@ -173,7 +173,13 @@ class SplitMomentAdamW(AdamW):
                 t = state["step"]
 
                 # AdamW: decoupled weight decay applied directly to the parameter.
-                if wd != 0:
+                # For bf16/fp16 params it is folded into the single fp32 update
+                # below: a separate in-place p.mul_(1 - lr*wd) rounds back to p
+                # whenever lr*wd is below half an ulp of the param dtype (2**-9
+                # for bf16), which drops weight decay entirely (e.g. lr 1.7e-4,
+                # wd 0.1).
+                low_precision = p.dtype in (torch.bfloat16, torch.float16)
+                if wd != 0 and not low_precision:
                     p.mul_(1.0 - lr * wd)
 
                 exp_avg.mul_(beta1).add_(g_m, alpha=1.0 - beta1)
@@ -212,7 +218,16 @@ class SplitMomentAdamW(AdamW):
                         n_clamped += int(bit.sum().item())
                         n_coords += bit.numel()
                         denom = torch.maximum(denom, floor)
-                p.addcdiv_(exp_avg, denom, value=-step_size)
+                if low_precision:
+                    # Decay and step in fp32, one rounding to the param dtype
+                    # (as torch's fused AdamW does).
+                    p32 = p.float()
+                    if wd != 0:
+                        p32.mul_(1.0 - lr * wd)
+                    p32.addcdiv_(exp_avg.float(), denom.float(), value=-step_size)
+                    p.copy_(p32)
+                else:
+                    p.addcdiv_(exp_avg, denom, value=-step_size)
 
         if w_max is not None:
             self._last_realized_max = realized_p999          # 99.9th pct (PRE-clamp)
